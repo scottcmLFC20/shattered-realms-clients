@@ -8,49 +8,248 @@
 			<script></script>
 			<eventHandlerList />
 			<Script isActive="yes" isFolder="no">
-				<name>SR Gauges (library)</name>
+				<name>SR UI (library)</name>
 				<packageName></packageName>
-				<script>-- Shattered Realms: HP / Mana / Enemy bars along the bottom of the window.
--- No moves bar: the server intentionally never sends moves.
+				<script>-- Shattered Realms: adjustable sidebar (Map / Chat / Vitals).
+-- Three Geyser.Adjustable.Container windows, docked to the right border by
+-- default. The player can drag, resize, float or close them; the layout is
+-- saved on exit/disconnect and restored on load. No moves bar: the server
+-- intentionally never sends moves.
 SR = SR or {}
-SR.state = SR.state or { hp = 0, mana = 0, maxhp = 1, maxmana = 1, enemy = "", enemypct = 0 }
-SR.BAR_H = 22
-SR.BAR_PAD = 3
+SR.state = SR.state or { hp = 0, mana = 0, maxhp = 1, maxmana = 1, enemy = "", enemypct = 0,
+  name = "", class = "", race = "", clan = "", level = "", align = "", pos = "" }
+SR.ui = SR.ui or {}
 
-function SR.gaugeY()
-  local _, h = getMainWindowSize()
-  return h - SR.BAR_H - SR.BAR_PAD
+-- Upgrade over the v2 package in the same session: drop its resize handler,
+-- its bottom gauges and its bottom border (left over because the objects and
+-- handler ids live in the SR table across package reinstalls).
+if SR.resizeHandler then
+  killAnonymousEventHandler(SR.resizeHandler)
+  SR.resizeHandler = nil
+end
+if SR.hpGauge and not SR.ui.built then
+  for _, k in ipairs({ "hpGauge", "manaGauge", "enemyGauge" }) do
+    if SR[k] then pcall(function() SR[k]:hide() end) end
+    SR[k] = nil
+  end
+  local bs = getBorderSizes() or {}
+  setBorderSizes(bs.top or 0, bs.right or 0, 0, bs.left or 0)
+end
+
+-- Default layout: right-hand sidebar, 30% of the window wide.
+SR.UI_DEFAULTS = {
+  mapWin    = { title = "Map",    y = "0%",  height = "45%" },
+  chatWin   = { title = "Chat",   y = "45%", height = "35%" },
+  vitalsWin = { title = "Vitals", y = "80%", height = "20%" },
+}
+SR.UI_ORDER = { "mapWin", "chatWin", "vitalsWin" }
+
+function SR.applyDefault(key)
+  local win = SR[key]
+  local d = SR.UI_DEFAULTS[key]
+  if not win or not d then return end
+  win:move("70%", d.y)
+  win:resize("30%", d.height)
+  win:attachToBorder("right")
+end
+
+function SR.makeWindow(key)
+  if SR[key] then return SR[key] end
+  local d = SR.UI_DEFAULTS[key]
+  SR[key] = Geyser.Adjustable.Container:new({
+    name = "SR_" .. key,
+    titleText = d.title,
+    x = "70%", y = d.y, width = "30%", height = d.height,
+    adjLabelstyle = "background-color: rgb(20,20,28); border: 1px solid rgb(70,70,90);",
+  })
+  return SR[key]
+end
+
+function SR.buildMapper()
+  if SR.mapper then return end
+  SR.mapper = Geyser.Mapper:new({
+    name = "SR_mapper", x = 0, y = 0, width = "100%", height = "100%",
+  }, SR.mapWin)
 end
 
 function SR.buildGauges()
   if SR.hpGauge then return end
-  setBorderBottom(SR.BAR_H + 2 * SR.BAR_PAD)
-  local y = SR.gaugeY()
-  local function make(name, x, r, g, b)
+  local function make(name, y, r, g, b)
     local gg = Geyser.Gauge:new({
-      name = name, x = x, y = y, width = "33%", height = SR.BAR_H,
-    })
+      name = name, x = 0, y = y, width = "100%", height = "22%",
+    }, SR.vitalsWin)
     gg.front:setColor(r, g, b)
     gg.back:setColor(math.floor(r / 4), math.floor(g / 4), math.floor(b / 4))
     gg:setValue(0, 1, "")
     return gg
   end
   SR.hpGauge    = make("SR_hpGauge",    "0%",  200, 30, 30)
-  SR.manaGauge  = make("SR_manaGauge",  "33%", 40, 80, 220)
-  SR.enemyGauge = make("SR_enemyGauge", "66%", 200, 120, 20)
+  SR.manaGauge  = make("SR_manaGauge",  "22%", 40, 80, 220)
+  SR.enemyGauge = make("SR_enemyGauge", "44%", 200, 120, 20)
   SR.enemyGauge:hide()
+  SR.statusLabel = Geyser.Label:new({
+    name = "SR_statusLabel", x = 0, y = "66%", width = "100%", height = "34%",
+  }, SR.vitalsWin)
+  SR.statusLabel:setStyleSheet("background-color: rgb(20,20,28); color: rgb(210,210,210);")
+  SR.statusLabel:setFontSize(9)
 end
 
-function SR.layoutGauges()
-  if not SR.hpGauge then return end
-  local y = SR.gaugeY()
-  SR.hpGauge:move(nil, y)
-  SR.manaGauge:move(nil, y)
-  SR.enemyGauge:move(nil, y)
+-- Chat log tabs inside chatWin: tab bar (22 px) + one MiniConsole per tab.
+-- Fed by gmcp.comm.channel. Tabs positioned by hand (not HBox) so hiding the
+-- Imm tab re-flows reliably.
+SR.chat = SR.chat or { tabs = {}, cons = {}, active = "All", immShown = false }
+
+SR.CHAT_TABS = { "All", "Chat", "Clan", "Tells", "Say", "Imm" }
+
+SR.CHAT_MAP = {}
+for tab, list in pairs({
+  Chat  = "gossip ooc auction bid heronet fgossip music grats quote ask answer qgossip mgossip agossip cgossip cgooc rp cb announce shout yell",
+  Clan  = "clan clooc",
+  Tells = "tell gtell",
+  Say   = "say sayooc",
+  Imm   = "immtalk emergency machat imptalk pray bitch",
+}) do
+  for ch in list:gmatch("%S+") do SR.CHAT_MAP[ch] = tab end
+end
+
+SR.CHAT_COLORS = {
+  gossip = "orange", ooc = "gold", auction = "khaki", bid = "khaki", heronet = "cyan",
+  fgossip = "orange", music = "violet", grats = "light_green", quote = "plum",
+  ask = "dodger_blue", answer = "dodger_blue", qgossip = "orange", mgossip = "orange",
+  agossip = "orange", cgossip = "orange", cgooc = "gold", rp = "hot_pink", cb = "light_blue",
+  announce = "yellow", shout = "tomato", yell = "tomato",
+  clan = "green", clooc = "light_green",
+  tell = "magenta", gtell = "pink",
+  say = "white", sayooc = "gainsboro",
+  immtalk = "red", emergency = "red", machat = "red", imptalk = "red", pray = "salmon", bitch = "salmon",
+}
+
+SR.CHAT_NAMES = {
+  ooc = "OOC", cgooc = "CGOOC", clooc = "CLOOC", sayooc = "SayOOC", gtell = "GTell",
+  rp = "RP", cb = "CB", fgossip = "FGossip", qgossip = "QGossip", mgossip = "MGossip",
+  agossip = "AGossip", cgossip = "CGossip", immtalk = "ImmTalk", machat = "MAChat",
+  imptalk = "ImpTalk", heronet = "HeroNet",
+}
+
+SR.CHAT_TAB_ON  = "background-color: rgb(55,55,85); color: rgb(235,235,235); border: 1px solid rgb(100,100,140);"
+SR.CHAT_TAB_OFF = "background-color: rgb(25,25,35); color: rgb(150,150,160); border: 1px solid rgb(50,50,65);"
+
+function SR.chatLayoutTabs()
+  local c = SR.chat
+  local shown = {}
+  for _, t in ipairs(SR.CHAT_TABS) do
+    if t ~= "Imm" or c.immShown then shown[#shown + 1] = t end
+  end
+  local w = 100 / #shown
+  for _, t in ipairs(SR.CHAT_TABS) do c.tabs[t]:hide() end
+  for i, t in ipairs(shown) do
+    local lbl = c.tabs[t]
+    lbl:move((i - 1) * w .. "%", 0)
+    lbl:resize(w .. "%", "100%")
+    lbl:show()
+  end
+end
+
+function SR.chatSelect(name)
+  local c = SR.chat
+  if not c.cons[name] then return end
+  c.active = name
+  for _, t in ipairs(SR.CHAT_TABS) do
+    if t == name then c.cons[t]:show() else c.cons[t]:hide() end
+    c.tabs[t]:setStyleSheet(t == name and SR.CHAT_TAB_ON or SR.CHAT_TAB_OFF)
+  end
+  -- a hidden Imm console must stay hidden even if it is never the active tab
+  SR.chatLayoutTabs()
+end
+
+function SR.buildChat()
+  local c = SR.chat
+  if c.built then return end
+  c.box = Geyser.VBox:new({ name = "SR_chatBox", x = 0, y = 0, width = "100%", height = "100%" }, SR.chatWin)
+  c.bar = Geyser.Container:new({ name = "SR_chatBar", height = 22, v_policy = Geyser.Fixed }, c.box)
+  c.body = Geyser.Container:new({ name = "SR_chatBody" }, c.box)
+  for _, t in ipairs(SR.CHAT_TABS) do
+    local lbl = Geyser.Label:new({ name = "SR_chatTab_" .. t, x = 0, y = 0, width = "16%", height = "100%" }, c.bar)
+    lbl:setStyleSheet(SR.CHAT_TAB_OFF)
+    lbl:setFontSize(9)
+    lbl:echo(t, nil, "c")
+    lbl:setClickCallback(function() SR.chatSelect(t) end)
+    c.tabs[t] = lbl
+    local con = Geyser.MiniConsole:new({
+      name = "SR_chatCon_" .. t, x = 0, y = 0, width = "100%", height = "100%",
+      autoWrap = true, color = "black", fontSize = 9,
+    }, c.body)
+    con:setColor("black")
+    con:setFontSize(9)
+    con:enableAutoWrap()
+    c.cons[t] = con
+  end
+  c.built = true
+  SR.chatSelect(c.active or "All")
+end
+
+local function chatClean(s)
+  s = tostring(s == nil and "" or s)
+  return (s:gsub("[\r\n]+", " "))
+end
+
+-- Injection-safe: colour is set with setFgColor and every piece of text goes
+-- through plain echo(), so no cecho/decho tag parsing ever sees player text.
+function SR.chatAppend(tab, rgb, line)
+  local con = SR.chat.cons[tab]
+  if not con then return end
+  local name = con.name
+  setFgColor(name, rgb[1], rgb[2], rgb[3])
+  echo(name, line .. "\n")
+end
+
+function SR.onChatChannel()
+  local m = gmcp and gmcp.comm and gmcp.comm.channel
+  if type(m) ~= "table" then return end
+  SR.buildUI()
+  local ch = chatClean(m.channel):lower()
+  local disp = SR.CHAT_NAMES[ch] or (ch:sub(1, 1):upper() .. ch:sub(2))
+  local line = string.format("[%s] [%s] %s: %s", os.date("%H:%M"), disp,
+    chatClean(m.talker), chatClean(m.text))
+  local cname = SR.CHAT_COLORS[ch] or "white"
+  local rgb = color_table and color_table[cname] or color_table and color_table.white or { 255, 255, 255 }
+  SR.chatAppend("All", rgb, line)
+  local tab = SR.CHAT_MAP[ch]
+  if tab then
+    if tab == "Imm" and not SR.chat.immShown then
+      SR.chat.immShown = true
+      SR.chatLayoutTabs()
+    end
+    SR.chatAppend(tab, rgb, line)
+  end
+end
+
+function SR.buildUI()
+  SR.makeWindow("mapWin")
+  SR.makeWindow("chatWin")
+  SR.makeWindow("vitalsWin")
+  SR.buildMapper()
+  SR.buildGauges()
+  SR.buildChat()
+  if not SR.ui.built then
+    -- First build this session: dock to defaults, then restore saved layout.
+    for _, key in ipairs(SR.UI_ORDER) do SR.applyDefault(key) end
+    pcall(function() Adjustable.Container:loadAll() end)
+    SR.ui.built = true
+  end
+end
+
+function SR.redrawStatus()
+  if not SR.statusLabel then return end
+  local s = SR.state
+  local function v(x) if x == nil or x == "" then return "?" end return tostring(x) end
+  SR.statusLabel:echo(string.format(
+    "%s - %s %s&lt;br&gt;Level %s  Align %s  %s&lt;br&gt;Clan: %s",
+    v(s.name), v(s.race), v(s.class), v(s.level), v(s.align), v(s.pos), v(s.clan)), nil, "l")
 end
 
 function SR.redrawGauges()
-  SR.buildGauges()
+  SR.buildUI()
   local s = SR.state
   local maxhp = math.max(s.maxhp, 1)
   local maxmana = math.max(s.maxmana, 1)
@@ -65,6 +264,7 @@ function SR.redrawGauges()
     SR.enemyGauge:setValue(math.max(0, math.min(s.enemypct, 100)), 100,
       string.format("%s %d%%", s.enemy, s.enemypct))
   end
+  SR.redrawStatus()
 end
 
 function SR.onVitals()
@@ -88,14 +288,81 @@ function SR.onStatus()
   if not c then return end
   SR.state.enemy = c.enemy or ""
   SR.state.enemypct = tonumber(c.enemypct) or 0
+  SR.state.level = c.level or SR.state.level
+  SR.state.align = c.align or SR.state.align
+  SR.state.pos = c.pos or SR.state.pos
   SR.redrawGauges()
 end
 
-if SR.resizeHandler then killAnonymousEventHandler(SR.resizeHandler) end
-SR.resizeHandler = registerAnonymousEventHandler("sysWindowResizeEvent", SR.layoutGauges)
+function SR.onBase()
+  local b = gmcp and gmcp.char and gmcp.char.base
+  if not b then return end
+  SR.state.name = b.name or SR.state.name
+  SR.state.class = b.class or SR.state.class
+  SR.state.race = b.race or SR.state.race
+  SR.state.clan = b.clan or SR.state.clan
+  SR.redrawGauges()
+end
 
+function SR.saveUI()
+  pcall(function() Adjustable.Container:saveAll() end)
+end
+
+-- Aliases: sr ui [reset|lock|unlock|show]
+function SR.uiEach(fn)
+  for _, key in ipairs(SR.UI_ORDER) do
+    if SR[key] then fn(SR[key], key) end
+  end
+end
+
+function SR.uiCommand(arg)
+  arg = (arg or ""):lower()
+  if arg == "reset" then
+    SR.uiEach(function(w, key)
+      w:unlockContainer()
+      w:show()
+      if w.minimized then pcall(function() w:restore() end) end
+      pcall(function() w:detach() end)
+      SR.applyDefault(key)
+    end)
+    SR.saveUI()
+    cecho("&lt;cyan&gt;[SR] Layout reset to defaults.\n")
+  elseif arg == "lock" then
+    SR.uiEach(function(w) w:lockContainer() end)
+    cecho("&lt;cyan&gt;[SR] Windows locked.\n")
+  elseif arg == "unlock" then
+    SR.uiEach(function(w) w:unlockContainer() end)
+    cecho("&lt;cyan&gt;[SR] Windows unlocked.\n")
+  elseif arg == "show" then
+    SR.uiEach(function(w) w:show() end)
+    cecho("&lt;cyan&gt;[SR] Windows shown.\n")
+  else
+    cecho("&lt;cyan&gt;[SR] Sidebar commands:\n")
+    echo("  sr ui         - this help\n")
+    echo("  sr ui reset   - restore default layout\n")
+    echo("  sr ui lock    - lock windows in place\n")
+    echo("  sr ui unlock  - allow moving/resizing\n")
+    echo("  sr ui show    - show Map, Chat and Vitals windows\n")
+  end
+end
+
+if SR.ui.aliasId then killAlias(SR.ui.aliasId) end
+SR.ui.aliasId = tempAlias("^sr ui(?: (\\w+))?$", function() SR.uiCommand(matches[2]) end)
+
+SR.ui.handlers = SR.ui.handlers or {}
+local function reg(event, fn)
+  if SR.ui.handlers[event] then killAnonymousEventHandler(SR.ui.handlers[event]) end
+  SR.ui.handlers[event] = registerAnonymousEventHandler(event, fn)
+end
+reg("sysExitEvent", SR.saveUI)
+reg("sysDisconnectionEvent", SR.saveUI)
+reg("gmcp.comm.channel", SR.onChatChannel)
+
+SR.buildUI()
+SR.redrawGauges()
 -- Draw straight away from data that arrived before this package loaded
 -- (installing mid-session): the game only resends vitals when they change.
+SR.onBase()
 SR.onMaxStats()
 SR.onVitals()
 SR.onStatus()
@@ -225,13 +492,14 @@ function SR.onRoom()
   centerview(num)
 end
 
--- Register the GMCP event handlers. This script loads after the gauges script,
--- so SR.onVitals / SR.onMaxStats / SR.onStatus / SR.onRoom are all defined here.
+-- Register the GMCP event handlers. This script loads after the UI script,
+-- so SR.onBase / SR.onVitals / SR.onMaxStats / SR.onStatus / SR.onRoom are all defined here.
 SR.handlerIds = SR.handlerIds or {}
 local function reg(event, fn)
   if SR.handlerIds[event] then killAnonymousEventHandler(SR.handlerIds[event]) end
   SR.handlerIds[event] = registerAnonymousEventHandler(event, fn)
 end
+reg("gmcp.char.base", SR.onBase)
 reg("gmcp.char.vitals", SR.onVitals)
 reg("gmcp.char.maxstats", SR.onMaxStats)
 reg("gmcp.char.status", SR.onStatus)
