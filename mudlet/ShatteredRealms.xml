@@ -20,6 +20,21 @@ SR.state = SR.state or { hp = 0, mana = 0, maxhp = 1, maxmana = 1, enemy = "", e
   name = "", class = "", race = "", clan = "", level = "", align = "", pos = "" }
 SR.ui = SR.ui or {}
 
+-- Saved settings (map zoom). table.load fills the table we pass; a missing
+-- or unreadable file is fine, defaults fill any missing key.
+SR.CFG_DEFAULTS = { mapZoom = 2 }
+SR.CFG_FILE = getMudletHomeDir() .. "/sr_ui.lua"
+SR.cfg = {}
+pcall(table.load, SR.CFG_FILE, SR.cfg)
+if type(SR.cfg) ~= "table" then SR.cfg = {} end
+for k, v in pairs(SR.CFG_DEFAULTS) do
+  if SR.cfg[k] == nil then SR.cfg[k] = v end
+end
+
+function SR.saveCfg()
+  pcall(table.save, SR.CFG_FILE, SR.cfg)
+end
+
 -- Upgrade over the v2 package in the same session: drop its resize handler,
 -- its bottom gauges and its bottom border (left over because the objects and
 -- handler ids live in the SR table across package reinstalls).
@@ -105,7 +120,11 @@ local function clamp255(n)
   return math.max(0, math.min(255, math.floor(n)))
 end
 
-function SR.echoAnsi(winName, text)
+-- Optional crop = { c1, c2, r1, r2, indent }: only visible columns c1..c2
+-- (1-based, per line, UTF-8 characters) and rows r1..r2 are echoed; every
+-- SGR escape is still processed so colour state stays right. indent = number
+-- of spaces echoed before the first output of each kept row.
+function SR.echoAnsi(winName, text, crop)
   text = tostring(text == nil and "" or text):gsub("\r", "")
   local st = { idx = nil, rgb = nil, bg = nil, bold = false }
   local function apply()
@@ -148,9 +167,35 @@ function SR.echoAnsi(winName, text)
       i = i + 1
     end
   end
+  local row, col, indented = 1, 0, false
   local function plain(seg)
     seg = seg:gsub("\27", "")
-    if seg ~= "" then apply(); echo(winName, seg) end
+    if seg == "" then return end
+    if not crop then apply(); echo(winName, seg); return end
+    local c1, c2 = crop[1] or 1, crop[2] or math.huge
+    local r1, r2 = crop[3] or 1, crop[4] or math.huge
+    local indent = crop[5] or 0
+    local buf = {}
+    local function flush()
+      if #buf == 0 then return end
+      apply()
+      local s = table.concat(buf)
+      if not indented then s = string.rep(" ", indent) .. s; indented = true end
+      echo(winName, s)
+      buf = {}
+    end
+    for ch in seg:gmatch("[%z\1-\127\194-\244][\128-\191]*") do
+      if ch == "\n" then
+        flush()
+        -- newline between two kept rows only (no trailing blank line)
+        if row &gt;= r1 and row + 1 &lt;= r2 then echo(winName, "\n") end
+        row, col, indented = row + 1, 0, false
+      else
+        col = col + 1
+        if row &gt;= r1 and row &lt;= r2 and col &gt;= c1 and col &lt;= c2 then buf[#buf + 1] = ch end
+      end
+    end
+    flush()
   end
   local pos = 1
   while true do
@@ -165,8 +210,29 @@ end
 
 -- Map window: one MiniConsole showing the server's own map (gmcp room.map).
 SR.map = SR.map or {}
-SR.MAP_COLS = 67
-SR.MAP_ROWS = 34
+-- Server grid is 67x34 with the player at column 34, row 18 (1-based).
+SR.MAP_FULL_COLS, SR.MAP_FULL_ROWS = 67, 34
+SR.MAP_CENTER_COL, SR.MAP_CENTER_ROW = 34, 18
+-- Zoom levels { cols, rows }; higher level = more zoomed in = smaller grid.
+SR.MAP_ZOOMS = { {67, 34}, {51, 26}, {41, 21}, {31, 16}, {21, 11} }
+
+local function zoomLevel()
+  local n = math.floor(tonumber(SR.cfg.mapZoom) or SR.CFG_DEFAULTS.mapZoom)
+  return math.max(1, math.min(#SR.MAP_ZOOMS, n))
+end
+SR.cfg.mapZoom = zoomLevel()
+SR.MAP_COLS = SR.MAP_ZOOMS[SR.cfg.mapZoom][1]
+SR.MAP_ROWS = SR.MAP_ZOOMS[SR.cfg.mapZoom][2]
+
+function SR.setMapZoom(n)
+  n = math.floor(tonumber(n) or SR.cfg.mapZoom)
+  n = math.max(1, math.min(#SR.MAP_ZOOMS, n))
+  SR.cfg.mapZoom = n
+  SR.MAP_COLS = SR.MAP_ZOOMS[n][1]
+  SR.MAP_ROWS = SR.MAP_ZOOMS[n][2]
+  SR.saveCfg()
+  SR.fitMap()
+end
 
 function SR.buildMap()
   if SR.mapCon then return end
@@ -196,12 +262,13 @@ function SR.drawMap()
       padX = math.max(0, math.floor((cols - SR.MAP_COLS) / 2))
       padY = math.max(0, math.floor((rows - SR.MAP_ROWS) / 2))
     end
-    local pad = string.rep(" ", padX)
-    local lines = {}
-    for line in (SR.map.text .. "\n"):gmatch("(.-)\n") do
-      lines[#lines + 1] = pad .. line
-    end
-    SR.echoAnsi(name, string.rep("\n", padY) .. table.concat(lines, "\n"))
+    -- Crop to the centre cols x rows around the player cell. Rows/columns
+    -- outside the window are parsed (colour state kept) but not echoed.
+    local fr = SR.MAP_CENTER_ROW - math.floor(SR.MAP_ROWS / 2)
+    local fc = SR.MAP_CENTER_COL - math.floor(SR.MAP_COLS / 2)
+    local crop = { fc, fc + SR.MAP_COLS - 1, fr, fr + SR.MAP_ROWS - 1, padX }
+    if padY &gt; 0 then echo(name, string.rep("\n", padY)) end
+    SR.echoAnsi(name, SR.map.text, crop)
   end
 end
 
@@ -520,11 +587,38 @@ function SR.uiCommand(arg)
     echo("  sr ui lock    - lock windows in place\n")
     echo("  sr ui unlock  - allow moving/resizing\n")
     echo("  sr ui show    - show Map, Chat and Vitals windows\n")
+    echo("  sr map zoom      - show map zoom level\n")
+    echo("  sr map zoom in   - zoom the map in\n")
+    echo("  sr map zoom out  - zoom the map out\n")
+    echo("  sr map zoom 1-5  - set map zoom level (1 = widest)\n")
   end
+end
+
+function SR.mapZoomCommand(arg)
+  arg = (arg or ""):lower()
+  local cur = SR.cfg.mapZoom
+  if arg == "in" then
+    SR.setMapZoom(cur + 1)
+  elseif arg == "out" then
+    SR.setMapZoom(cur - 1)
+  elseif tonumber(arg) then
+    SR.setMapZoom(tonumber(arg))
+  else
+    local z = SR.MAP_ZOOMS[cur]
+    cecho(string.format("&lt;cyan&gt;[SR] Map zoom level %d of %d (%dx%d).\n", cur, #SR.MAP_ZOOMS, z[1], z[2]))
+    echo("  sr map zoom in   - zoom in\n")
+    echo("  sr map zoom out  - zoom out\n")
+    echo("  sr map zoom 1-5  - set level (1 = widest)\n")
+    return
+  end
+  local z = SR.MAP_ZOOMS[SR.cfg.mapZoom]
+  cecho(string.format("&lt;cyan&gt;[SR] Map zoom level %d of %d (%dx%d).\n", SR.cfg.mapZoom, #SR.MAP_ZOOMS, z[1], z[2]))
 end
 
 if SR.ui.aliasId then killAlias(SR.ui.aliasId) end
 SR.ui.aliasId = tempAlias("^sr ui(?: (\\w+))?$", function() SR.uiCommand(matches[2]) end)
+if SR.ui.mapAliasId then killAlias(SR.ui.mapAliasId) end
+SR.ui.mapAliasId = tempAlias("^sr map zoom(?: (\\w+))?$", function() SR.mapZoomCommand(matches[2]) end)
 
 SR.ui.handlers = SR.ui.handlers or {}
 local function reg(event, fn)
