@@ -36,6 +36,18 @@ if SR.hpGauge and not SR.ui.built then
   setBorderSizes(bs.top or 0, bs.right or 0, 0, bs.left or 0)
 end
 
+-- Upgrade over v3/v4: the old map script and its gmcp handlers
+-- (stored by event name in SR.handlerIds) are gone. Kill them;
+-- this script now registers the char.* handlers itself.
+if SR.mapper then
+  pcall(function() SR.mapper:hide() end)
+  SR.mapper = nil
+end
+if SR.handlerIds then
+  for _, id in pairs(SR.handlerIds) do pcall(killAnonymousEventHandler, id) end
+  SR.handlerIds = nil
+end
+
 -- Default layout: right-hand sidebar, 30% of the window wide.
 SR.UI_DEFAULTS = {
   mapWin    = { title = "Map",    y = "0%",  height = "45%" },
@@ -65,11 +77,146 @@ function SR.makeWindow(key)
   return SR[key]
 end
 
-function SR.buildMapper()
-  if SR.mapper then return end
-  SR.mapper = Geyser.Mapper:new({
-    name = "SR_mapper", x = 0, y = 0, width = "100%", height = "100%",
+-- ANSI renderer. Injection-safe: only SGR escapes are interpreted, colours
+-- are set with setFgColor/setBgColor, and every text segment goes through
+-- plain echo() (never cecho/decho), so server/player text is never parsed
+-- for colour tags.
+SR.ANSI16 = {
+  [0] = {0,0,0}, {205,0,0}, {0,205,0}, {205,205,0}, {0,0,238}, {205,0,205}, {0,205,205}, {229,229,229},
+  {127,127,127}, {255,0,0}, {0,255,0}, {255,255,0}, {92,92,255}, {255,0,255}, {0,255,255}, {255,255,255},
+}
+SR.ANSI_DEF_FG = { 192, 192, 192 }
+SR.ANSI_DEF_BG = { 0, 0, 0 }
+
+local function xterm256(n)
+  n = math.max(0, math.min(255, n))
+  if n &lt; 16 then return SR.ANSI16[n] end
+  if n &lt; 232 then
+    local lv = { [0] = 0, 95, 135, 175, 215, 255 }
+    n = n - 16
+    return { lv[math.floor(n / 36)], lv[math.floor(n / 6) % 6], lv[n % 6] }
+  end
+  local g = 8 + 10 * (n - 232)
+  return { g, g, g }
+end
+
+local function clamp255(n)
+  n = tonumber(n) or 0
+  return math.max(0, math.min(255, math.floor(n)))
+end
+
+function SR.echoAnsi(winName, text)
+  text = tostring(text == nil and "" or text):gsub("\r", "")
+  local st = { idx = nil, rgb = nil, bg = nil, bold = false }
+  local function apply()
+    local fg = st.rgb
+    if not fg then
+      if st.idx then fg = SR.ANSI16[st.bold and st.idx + 8 or st.idx] else fg = SR.ANSI_DEF_FG end
+    end
+    local bg = st.bg or SR.ANSI_DEF_BG
+    setFgColor(winName, fg[1], fg[2], fg[3])
+    setBgColor(winName, bg[1], bg[2], bg[3])
+  end
+  local function sgr(params)
+    local list = {}
+    if params == "" then list[1] = 0 else
+      for p in (params .. ";"):gmatch("([^;]*);") do list[#list + 1] = tonumber(p) or 0 end
+    end
+    local i = 1
+    while i &lt;= #list do
+      local c = list[i]
+      if c == 0 then st.idx, st.rgb, st.bg, st.bold = nil, nil, nil, false
+      elseif c == 1 then st.bold = true
+      elseif c == 22 then st.bold = false
+      elseif c &gt;= 30 and c &lt;= 37 then st.idx, st.rgb = c - 30, nil
+      elseif c == 39 then st.idx, st.rgb = nil, nil
+      elseif c &gt;= 40 and c &lt;= 47 then st.bg = SR.ANSI16[c - 40]
+      elseif c == 49 then st.bg = nil
+      elseif c &gt;= 90 and c &lt;= 97 then st.idx, st.rgb = nil, SR.ANSI16[c - 90 + 8]
+      elseif c &gt;= 100 and c &lt;= 107 then st.bg = SR.ANSI16[c - 100 + 8]
+      elseif c == 38 or c == 48 then
+        local rgb
+        if list[i + 1] == 5 and list[i + 2] then
+          rgb = xterm256(list[i + 2]); i = i + 2
+        elseif list[i + 1] == 2 and list[i + 4] then
+          rgb = { clamp255(list[i + 2]), clamp255(list[i + 3]), clamp255(list[i + 4]) }; i = i + 4
+        end
+        if rgb then
+          if c == 38 then st.idx, st.rgb = nil, rgb else st.bg = rgb end
+        end
+      end
+      i = i + 1
+    end
+  end
+  local function plain(seg)
+    seg = seg:gsub("\27", "")
+    if seg ~= "" then apply(); echo(winName, seg) end
+  end
+  local pos = 1
+  while true do
+    local s, e, params, final = text:find("\27%[([%d;:]*)(%a)", pos)
+    if not s then break end
+    plain(text:sub(pos, s - 1))
+    if final == "m" then sgr((params:gsub(":", ";"))) end
+    pos = e + 1
+  end
+  plain(text:sub(pos))
+end
+
+-- Map window: one MiniConsole showing the server's own map (gmcp room.map).
+SR.map = SR.map or {}
+SR.MAP_COLS = 81
+SR.MAP_ROWS = 36
+
+function SR.buildMap()
+  if SR.mapCon then return end
+  SR.mapCon = Geyser.MiniConsole:new({
+    name = "SR_mapCon", x = 0, y = 0, width = "100%", height = "100%",
+    autoWrap = false, color = "black", fontSize = 8,
   }, SR.mapWin)
+  local con = SR.mapCon
+  pcall(function() con:setColor("black") end)
+  pcall(function() con:disableAutoWrap() end)
+  pcall(function() con:disableScrollBar() end)
+  pcall(function() con:disableHorizontalScrollBar() end)
+end
+
+function SR.drawMap()
+  local con = SR.mapCon
+  if not con then return end
+  local name = con.name
+  clearWindow(name)
+  if SR.map.text and SR.map.text ~= "" then SR.echoAnsi(name, SR.map.text) end
+end
+
+-- Largest font size (6..14) at which 81x36 characters fit the console.
+function SR.fitMap()
+  local con = SR.mapCon
+  if not con then return end
+  local w, h = con:get_width(), con:get_height()
+  if not w or not h or w &lt;= 0 or h &lt;= 0 then return end
+  local best = 6
+  for size = 6, 14 do
+    local cw, ch = calcFontSize(size)
+    if cw and ch and SR.MAP_COLS * cw &lt;= w and SR.MAP_ROWS * ch &lt;= h then best = size end
+  end
+  con:setFontSize(best)
+  SR.map.font = best
+  SR.drawMap()
+end
+
+function SR.onMap()
+  local m = gmcp and gmcp.room and gmcp.room.map
+  if type(m) ~= "table" or type(m.text) ~= "string" then return end
+  SR.buildUI()
+  local t = m.text:gsub("\r", ""):gsub("\n+$", "")
+  SR.map.text = t
+  SR.drawMap()
+end
+
+function SR.onMapResize(_, name)
+  if type(name) == "string" and name ~= "SR_mapWin" then return end
+  SR.fitMap()
 end
 
 function SR.buildGauges()
@@ -195,11 +342,23 @@ end
 
 -- Injection-safe: colour is set with setFgColor and every piece of text goes
 -- through plain echo(), so no cecho/decho tag parsing ever sees player text.
-function SR.chatAppend(tab, rgb, line)
+function SR.chatAppend(tab, rgb, line, ansi)
   local con = SR.chat.cons[tab]
   if not con then return end
   local name = con.name
+  if ansi then
+    -- grey timestamp, then the server's own coloured line
+    setFgColor(name, 150, 150, 150)
+    setBgColor(name, 0, 0, 0)
+    echo(name, string.format("[%s] ", os.date("%H:%M")))
+    SR.echoAnsi(name, ansi)
+    setFgColor(name, 192, 192, 192)
+    setBgColor(name, 0, 0, 0)
+    echo(name, "\n")
+    return
+  end
   setFgColor(name, rgb[1], rgb[2], rgb[3])
+  setBgColor(name, 0, 0, 0)
   echo(name, line .. "\n")
 end
 
@@ -213,14 +372,16 @@ function SR.onChatChannel()
     chatClean(m.talker), chatClean(m.text))
   local cname = SR.CHAT_COLORS[ch] or "white"
   local rgb = color_table and color_table[cname] or color_table and color_table.white or { 255, 255, 255 }
-  SR.chatAppend("All", rgb, line)
+  local ansi = type(m.line) == "string" and chatClean(m.line) or ""
+  if ansi == "" then ansi = nil end
+  SR.chatAppend("All", rgb, line, ansi)
   local tab = SR.CHAT_MAP[ch]
   if tab then
     if tab == "Imm" and not SR.chat.immShown then
       SR.chat.immShown = true
       SR.chatLayoutTabs()
     end
-    SR.chatAppend(tab, rgb, line)
+    SR.chatAppend(tab, rgb, line, ansi)
   end
 end
 
@@ -228,7 +389,7 @@ function SR.buildUI()
   SR.makeWindow("mapWin")
   SR.makeWindow("chatWin")
   SR.makeWindow("vitalsWin")
-  SR.buildMapper()
+  SR.buildMap()
   SR.buildGauges()
   SR.buildChat()
   if not SR.ui.built then
@@ -357,8 +518,16 @@ end
 reg("sysExitEvent", SR.saveUI)
 reg("sysDisconnectionEvent", SR.saveUI)
 reg("gmcp.comm.channel", SR.onChatChannel)
+reg("gmcp.char.base", SR.onBase)
+reg("gmcp.char.vitals", SR.onVitals)
+reg("gmcp.char.maxstats", SR.onMaxStats)
+reg("gmcp.char.status", SR.onStatus)
+reg("gmcp.room.map", SR.onMap)
+reg("sysWindowResizeEvent", SR.onMapResize)
+reg("AdjustableContainerRepositionFinish", SR.onMapResize)
 
 SR.buildUI()
+SR.fitMap()
 SR.redrawGauges()
 -- Draw straight away from data that arrived before this package loaded
 -- (installing mid-session): the game only resends vitals when they change.
@@ -366,144 +535,7 @@ SR.onBase()
 SR.onMaxStats()
 SR.onVitals()
 SR.onStatus()
-</script>
-				<eventHandlerList></eventHandlerList>
-			</Script>
-			<Script isActive="yes" isFolder="no">
-				<name>SR Mapper (library)</name>
-				<packageName></packageName>
-				<script>-- Shattered Realms: automatic map from gmcp.room.info.
--- The room number the game sends is used directly as the Mudlet room id.
--- (It is a stable per-room id, not the game's internal room number.)
-SR = SR or {}
-SR.map = SR.map or { last = nil, exits = {}, pending = {} }
-
--- Map info box: Mudlet's built-in one shows the room id number. Swap it for
--- one that shows only the room and area names. Needs Mudlet 4.11+; on older
--- versions pcall skips this and the default box stays.
-pcall(function()
-  registerMapInfo("Shattered Realms", function(roomId, selectionSize, areaId)
-    if not roomId or roomId == -1 or not roomExists(roomId) then return "" end
-    local area = areaId and getRoomAreaName(areaId)
-    if type(area) ~= "string" then area = "" end
-    return string.format("Room: %s\nArea: %s", getRoomName(roomId) or "", area)
-  end)
-  disableMapInfo("Short")
-  disableMapInfo("Full")
-  enableMapInfo("Shattered Realms")
-end)
-
-SR.DIRS = {
-  n = { name = "north", dx = 0,  dy = 1,  dz = 0 },
-  s = { name = "south", dx = 0,  dy = -1, dz = 0 },
-  e = { name = "east",  dx = 1,  dy = 0,  dz = 0 },
-  w = { name = "west",  dx = -1, dy = 0,  dz = 0 },
-  u = { name = "up",    dx = 0,  dy = 0,  dz = 1 },
-  d = { name = "down",  dx = 0,  dy = 0,  dz = -1 },
-}
-
-function SR.areaFor(zone)
-  if zone == nil or zone == "" then zone = "Unknown" end
-  local t = getAreaTable() or {}
-  if not t[zone] then
-    addAreaName(zone)
-    t = getAreaTable() or {}
-  end
-  return t[zone]
-end
-
--- Which direction leads from room 'from' to room 'to', per the exits we saw there.
-function SR.dirTo(from, to)
-  local ex = SR.map.exits[from]
-  if not ex then return nil end
-  for d, target in pairs(ex) do
-    if target == to and SR.DIRS[d] then return d end
-  end
-  return nil
-end
-
-function SR.linkExit(from, dirKey, target)
-  setExit(from, target, SR.DIRS[dirKey].name)
-end
-
-function SR.onRoom()
-  local r = gmcp and gmcp.room and gmcp.room.info
-  if not r or r.num == nil then return end
-  local num = tonumber(r.num)
-  -- -1 means the character cannot see: keep the old position, draw nothing.
-  if not num or num &lt; 0 then return end
-  local exits = r.exits or {}
-  local prev = SR.map.last
-  local areaId = SR.areaFor(r.zone)
-
-  if not roomExists(num) then
-    addRoom(num)
-    local x, y, z = 0, 0, 0
-    local guessed = false
-    if prev and roomExists(prev) then
-      local px, py, pz = getRoomCoordinates(prev)
-      local dir = SR.dirTo(prev, num)
-      if dir then
-        local o = SR.DIRS[dir]
-        x, y, z = px + o.dx, py + o.dy, pz + o.dz
-      else
-        -- Arrived some other way (portal, recall, ...): park it beside the
-        -- previous room and flag it so the player can see it is a guess.
-        x, y, z = px + 3, py, pz
-        guessed = true
-      end
-    end
-    setRoomArea(num, areaId)
-    setRoomCoordinates(num, x, y, z)
-    if guessed then setRoomChar(num, "?") end
-    -- Rooms that already pointed at this one can now be linked.
-    local waiting = SR.map.pending[num]
-    if waiting then
-      for _, p in ipairs(waiting) do
-        if roomExists(p.from) then SR.linkExit(p.from, p.dir, num) end
-      end
-      SR.map.pending[num] = nil
-    end
-  end
-
-  setRoomName(num, r.name or "")
-  setRoomUserData(num, "terrain", r.terrain or "")
-  setRoomUserData(num, "zone", r.zone or "")
-
-  for d, target in pairs(exits) do
-    if SR.DIRS[d] and type(target) == "number" then
-      if roomExists(target) then
-        SR.linkExit(num, d, target)
-      else
-        setRoomUserData(num, "pending_" .. d, tostring(target))
-        local list = SR.map.pending[target] or {}
-        SR.map.pending[target] = list
-        local dup = false
-        for _, p in ipairs(list) do
-          if p.from == num and p.dir == d then dup = true end
-        end
-        if not dup then table.insert(list, { from = num, dir = d }) end
-      end
-    end
-  end
-
-  SR.map.exits[num] = exits
-  SR.map.last = num
-  centerview(num)
-end
-
--- Register the GMCP event handlers. This script loads after the UI script,
--- so SR.onBase / SR.onVitals / SR.onMaxStats / SR.onStatus / SR.onRoom are all defined here.
-SR.handlerIds = SR.handlerIds or {}
-local function reg(event, fn)
-  if SR.handlerIds[event] then killAnonymousEventHandler(SR.handlerIds[event]) end
-  SR.handlerIds[event] = registerAnonymousEventHandler(event, fn)
-end
-reg("gmcp.char.base", SR.onBase)
-reg("gmcp.char.vitals", SR.onVitals)
-reg("gmcp.char.maxstats", SR.onMaxStats)
-reg("gmcp.char.status", SR.onStatus)
-reg("gmcp.room.info", SR.onRoom)
+SR.onMap()
 </script>
 				<eventHandlerList></eventHandlerList>
 			</Script>
