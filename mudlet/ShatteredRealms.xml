@@ -11,7 +11,7 @@
 				<name>SR UI (library)</name>
 				<packageName></packageName>
 				<script>-- Shattered Realms: adjustable sidebar (Map / Chat / Vitals).
--- Three Geyser.Adjustable.Container windows, docked to the right border by
+-- Three Adjustable.Container windows, docked to the right border by
 -- default. The player can drag, resize, float or close them; the layout is
 -- saved on exit/disconnect and restored on load. No moves bar: the server
 -- intentionally never sends moves.
@@ -56,7 +56,7 @@ end
 function SR.makeWindow(key)
   if SR[key] then return SR[key] end
   local d = SR.UI_DEFAULTS[key]
-  SR[key] = Geyser.Adjustable.Container:new({
+  SR[key] = Adjustable.Container:new({
     name = "SR_" .. key,
     titleText = d.title,
     x = "70%", y = d.y, width = "30%", height = d.height,
