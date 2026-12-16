@@ -165,8 +165,8 @@ end
 
 -- Map window: one MiniConsole showing the server's own map (gmcp room.map).
 SR.map = SR.map or {}
-SR.MAP_COLS = 81
-SR.MAP_ROWS = 36
+SR.MAP_COLS = 67
+SR.MAP_ROWS = 34
 
 function SR.buildMap()
   if SR.mapCon then return end
@@ -186,10 +186,26 @@ function SR.drawMap()
   if not con then return end
   local name = con.name
   clearWindow(name)
-  if SR.map.text and SR.map.text ~= "" then SR.echoAnsi(name, SR.map.text) end
+  if SR.map.text and SR.map.text ~= "" then
+    local padX, padY = 0, 0
+    local cw, chh = calcFontSize(SR.map.font or 8)
+    local w, h = con:get_width(), con:get_height()
+    if cw and chh and cw &gt; 0 and chh &gt; 0 and w and h then
+      local cols = math.floor(w / cw)
+      local rows = math.floor(h / chh)
+      padX = math.max(0, math.floor((cols - SR.MAP_COLS) / 2))
+      padY = math.max(0, math.floor((rows - SR.MAP_ROWS) / 2))
+    end
+    local pad = string.rep(" ", padX)
+    local lines = {}
+    for line in (SR.map.text .. "\n"):gmatch("(.-)\n") do
+      lines[#lines + 1] = pad .. line
+    end
+    SR.echoAnsi(name, string.rep("\n", padY) .. table.concat(lines, "\n"))
+  end
 end
 
--- Largest font size (6..14) at which 81x36 characters fit the console.
+-- Largest font size (6..14) at which 67x34 characters fit the console.
 function SR.fitMap()
   local con = SR.mapCon
   if not con then return end
